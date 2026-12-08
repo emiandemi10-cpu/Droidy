@@ -1,0 +1,310 @@
+name: Build QEMU for Android arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      qemu_version:
+        description: "Versão do QEMU (série 11.x, ex.: 11.1.3)"
+        required: true
+        default: "11.1.3"
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: r27c
+  ANDROID_API: "26"
+  PREFIX: /tmp/prefix
+  SHARDS: "10"
+  ZLIB_VERSION: "1.3.1"
+  LIBFFI_VERSION: "3.4.6"
+  PCRE2_VERSION: "10.44"
+  PIXMAN_VERSION: "0.44.2"
+  GLIB_VERSION: "2.80.4"
+  QEMU_VERSION: ${{ inputs.qemu_version || '11.1.3' }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1) Dependências (zlib, libffi, pcre2, pixman, glib) para Android arm64
+  # ------------------------------------------------------------------
+  deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Instalar ferramentas do host
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build meson pkg-config python3 \
+            libglib2.0-dev-bin autoconf automake libtool cmake flex bison gettext
+
+      - name: Instalar Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Preparar toolchain e cross file do Meson
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64"
+          {
+            echo "NDK=${{ steps.setup-ndk.outputs.ndk-path }}"
+            echo "TC=$TC"
+            echo "CC=$TC/bin/aarch64-linux-android${ANDROID_API}-clang"
+            echo "CXX=$TC/bin/aarch64-linux-android${ANDROID_API}-clang++"
+            echo "AR=$TC/bin/llvm-ar"
+            echo "RANLIB=$TC/bin/llvm-ranlib"
+            echo "STRIP=$TC/bin/llvm-strip"
+            echo "PKG_CONFIG_LIBDIR=$PREFIX/lib/pkgconfig"
+            echo "MESON_CROSS=$HOME/android-cross.ini"
+          } >> "$GITHUB_ENV"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+          mkdir -p "$PREFIX" "$HOME/src"
+
+          cat > "$HOME/android-cross.ini" <<EOF
+          [binaries]
+          c = '$TC/bin/aarch64-linux-android${ANDROID_API}-clang'
+          cpp = '$TC/bin/aarch64-linux-android${ANDROID_API}-clang++'
+          ar = '$TC/bin/llvm-ar'
+          ranlib = '$TC/bin/llvm-ranlib'
+          strip = '$TC/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+
+          [built-in options]
+          c_args = ['-fPIC']
+          cpp_args = ['-fPIC']
+          default_library = 'static'
+
+          [properties]
+          needs_exe_wrapper = true
+          EOF
+
+      - name: Compilar zlib, pcre2, libffi, pixman e glib
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$HOME/src"
+          CM_ARGS=(
+            "-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake"
+            "-DANDROID_ABI=arm64-v8a"
+            "-DANDROID_PLATFORM=android-$ANDROID_API"
+            "-DCMAKE_INSTALL_PREFIX=$PREFIX"
+            "-DBUILD_SHARED_LIBS=OFF"
+            "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+          )
+
+          # zlib
+          curl -fL "https://zlib.net/zlib-$ZLIB_VERSION.tar.gz" | tar xz
+          cmake -S "zlib-$ZLIB_VERSION" -B build-zlib "${CM_ARGS[@]}"
+          cmake --build build-zlib -j"$(nproc)"
+          cmake --install build-zlib
+
+          # pcre2 (só 8-bit, que é o que o glib usa)
+          curl -fL "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2_VERSION/pcre2-$PCRE2_VERSION.tar.gz" | tar xz
+          cmake -S "pcre2-$PCRE2_VERSION" -B build-pcre2 "${CM_ARGS[@]}" \
+            -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF \
+            -DPCRE2_SUPPORT_JIT=OFF -DPCRE2_BUILD_PCRE2_8=ON \
+            -DPCRE2_BUILD_PCRE2_16=OFF -DPCRE2_BUILD_PCRE2_32=OFF
+          cmake --build build-pcre2 -j"$(nproc)"
+          cmake --install build-pcre2
+
+          # libffi (autotools)
+          curl -fL "https://github.com/libffi/libffi/releases/download/v$LIBFFI_VERSION/libffi-$LIBFFI_VERSION.tar.gz" | tar xz
+          (
+            cd "libffi-$LIBFFI_VERSION"
+            ./configure --host=aarch64-linux-android --prefix="$PREFIX" \
+              --enable-static --disable-shared --disable-docs
+            make -j"$(nproc)"
+            make install
+          )
+
+          # pixman (meson)
+          curl -fL "https://cairographics.org/releases/pixman-$PIXMAN_VERSION.tar.gz" | tar xz
+          meson setup build-pixman "pixman-$PIXMAN_VERSION" --cross-file "$MESON_CROSS" \
+            --prefix "$PREFIX" --default-library static \
+            -Dtests=disabled -Ddemos=disabled
+          meson compile -C build-pixman
+          meson install -C build-pixman
+
+          # glib (meson) — precisa de libffi e pcre2 via pkg-config
+          curl -fL "https://download.gnome.org/sources/glib/2.80/glib-$GLIB_VERSION.tar.xz" | tar xJ
+          meson setup build-glib "glib-$GLIB_VERSION" --cross-file "$MESON_CROSS" \
+            --prefix "$PREFIX" --default-library static \
+            -Dtests=false -Dlibmount=disabled -Dselinux=disabled \
+            -Dxattr=false -Dlibelf=disabled -Dnls=disabled \
+            -Dsysprof=disabled -Dman-pages=disabled -Ddocumentation=false
+          meson compile -C build-glib
+          meson install -C build-glib
+
+      - name: Empacotar dependências
+        shell: bash
+        run: |
+          tar -C /tmp -cJf /tmp/qemu-android-deps.tar.xz prefix
+          ls -lh /tmp/qemu-android-deps.tar.xz
+
+      - name: Enviar dependências como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-android-deps
+          path: /tmp/qemu-android-deps.tar.xz
+          retention-days: 1
+
+  # ------------------------------------------------------------------
+  # 2) QEMU: cada shard compila um subconjunto dos targets system emulation
+  # ------------------------------------------------------------------
+  qemu:
+    needs: deps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Instalar ferramentas do host
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build meson pkg-config python3 \
+            flex bison gettext libglib2.0-dev-bin
+
+      - name: Instalar Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Preparar toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64"
+          {
+            echo "NDK=${{ steps.setup-ndk.outputs.ndk-path }}"
+            echo "TC=$TC"
+            echo "CC=$TC/bin/aarch64-linux-android${ANDROID_API}-clang"
+            echo "CXX=$TC/bin/aarch64-linux-android${ANDROID_API}-clang++"
+            echo "AR=$TC/bin/llvm-ar"
+            echo "RANLIB=$TC/bin/llvm-ranlib"
+            echo "STRIP=$TC/bin/llvm-strip"
+            echo "PKG_CONFIG_LIBDIR=$PREFIX/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+
+      - name: Baixar dependências
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-android-deps
+          path: /tmp
+
+      - name: Extrair dependências
+        shell: bash
+        run: tar -C /tmp -xJf /tmp/qemu-android-deps.tar.xz
+
+      - name: Baixar código-fonte do QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz" | tar xJ
+
+      - name: Configurar (targets desta shard)
+        shell: bash
+        working-directory: qemu-${{ env.QEMU_VERSION }}
+        run: |
+          set -euo pipefail
+          ALL=$(ls configs/targets/*-softmmu.mak | xargs -n1 basename | sed 's/\.mak$//' | sort)
+          TARGETS=$(echo "$ALL" | awk -v n="$SHARDS" -v s="${{ matrix.shard }}" '(NR-1)%n==s' | paste -sd, -)
+          echo "Targets desta shard: $TARGETS"
+          echo "$TARGETS" > "$GITHUB_WORKSPACE/targets-shard-${{ matrix.shard }}.txt"
+
+          ./configure \
+            --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --strip="$STRIP" \
+            --host-cc=gcc \
+            --cpu=aarch64 \
+            --target-list="$TARGETS" \
+            --extra-cflags="-I$PREFIX/include" \
+            --extra-ldflags="-L$PREFIX/lib" \
+            --enable-tcg \
+            --disable-kvm --disable-xen --disable-hvf --disable-whpx --disable-nvmm \
+            --disable-user --disable-linux-user --disable-bsd-user \
+            --disable-docs --disable-tools --disable-guest-agent \
+            --disable-werror --disable-plugins \
+            --disable-gtk --disable-sdl --disable-opengl --disable-vnc \
+            --disable-spice --disable-curses --disable-slirp --disable-usb-redir \
+            --disable-libusb --disable-dbus-display --disable-png --disable-jpeg \
+            --disable-curl --disable-alsa --disable-pa --disable-pipewire \
+            --disable-jack --disable-oss --disable-vde --disable-rbd \
+            --disable-glusterfs --disable-libssh --disable-capstone \
+            --disable-selinux --disable-virglrenderer \
+            --disable-linux-io-uring
+
+      - name: Compilar
+        shell: bash
+        working-directory: qemu-${{ env.QEMU_VERSION }}
+        run: make -j"$(nproc)"
+
+      - name: Coletar binários e firmware
+        shell: bash
+        working-directory: qemu-${{ env.QEMU_VERSION }}
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+
+          # Binários como lib*.so para o Android empacotar em nativeLibraryDir (jniLibs)
+          for f in qemu-system-*; do
+            [ -f "$f" ] || continue
+            "$STRIP" "$f"
+            cp "$f" "$DIST/lib${f}.so"
+          done
+
+          # Firmware (pc-bios) — só a shard 0 envia, para não duplicar
+          if [ "${{ matrix.shard }}" = "0" ]; then
+            cp -r pc-bios "$DIST/pc-bios"
+          fi
+
+          ls -lh "$DIST"
+
+      - name: Enviar artifact da shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-android-arm64-shard-${{ matrix.shard }}
+          path: |
+            dist/
+            targets-shard-${{ matrix.shard }}.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ------------------------------------------------------------------
+  # 3) Juntar todas as shards em um único artifact
+  # ------------------------------------------------------------------
+  collect:
+    needs: qemu
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Baixar todas as shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qemu-android-arm64-shard-*
+          path: all
+          merge-multiple: true
+
+      - name: Listar resultado
+        shell: bash
+        run: |
+          ls -lh all
+          du -sh all
+
+      - name: Enviar pacote final
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-${{ env.QEMU_VERSION }}-android-arm64-all
+          path: all/
+          retention-days: 14
